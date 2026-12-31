@@ -417,19 +417,29 @@ function setLevel(i,level){
  else song.volume=level;
  song.muted=!enabled||(!gains[i]&&level===0)
 }
+// 微信内置浏览器（安卓/iOS）默认不让网页无手势自动出声。借助微信 JS 桥：在 WeixinJSBridge.invoke('getNetworkType') 的回调里调 play()/resume()，
+// 微信会把这次调用当作“用户允许播放”，于是在微信里点开链接就能自动进片带配乐，不用再额外点一下。其它浏览器没有这个桥，照旧直接调。
+let inWechatGrant=false;
+function wechatPlay(fn){
+ const w=window.WeixinJSBridge;
+ if(inWechatGrant||!w||typeof w.invoke!=='function')return fn();
+ try{w.invoke('getNetworkType',{},()=>{const prev=inWechatGrant;inWechatGrant=true;try{fn()}finally{inWechatGrant=prev}})}catch(e){fn()}
+}
 function playTrack(i,prime=false){
  const song=songs[i],id=runID;
  if(!hasTrack(i)||document.hidden)return;
- const pending=song.play();
- if(!pending)return;
- pending.then(()=>{
-  if(id===runID&&prime&&age<T.heart){song.pause();song.currentTime=0}
- }).catch(e=>{
-  if(id!==runID||e.name==='AbortError'||prime)return;
-  if(e.name==='NotAllowedError'){
-   soundState(false);songs.forEach(s=>s.muted=true);
-   musicNotice('轻触屏幕任意处，开启配乐')
-  }else musicNotice(''+songTitles[i]+'无法播放，请使用可播放的音频文件')
+ wechatPlay(()=>{
+  const pending=song.play();
+  if(!pending)return;
+  pending.then(()=>{
+   if(id===runID&&prime&&age<T.heart){song.pause();song.currentTime=0}
+  }).catch(e=>{
+   if(id!==runID||e.name==='AbortError'||prime)return;
+   if(e.name==='NotAllowedError'){
+    soundState(false);songs.forEach(s=>s.muted=true);
+    musicNotice('轻触屏幕任意处，开启配乐')
+   }else musicNotice(''+songTitles[i]+'无法播放，请使用可播放的音频文件')
+  })
  })
 }
 // 配乐歌词字幕：原曲 LRC 时间轴映射到剪辑时间。A 段（原曲 1:00.5–1:45 = 0–44.5s，orig = clip + 60.5，
@@ -509,7 +519,7 @@ function syncMusic(crossed){
 }
 function startScore(){
  ++runID;prepareSound();
- if(audio&&audio.state!=='running')audio.resume().catch(()=>{});
+ wechatPlay(()=>{if(audio&&audio.state!=='running')audio.resume().catch(()=>{})});
  if(hasTrack(0)){songs[0].currentTime=0;setLevel(0,MUSIC_BASE);playTrack(0)}
 }
 function stopScore(){
@@ -544,6 +554,14 @@ function wakeSound(e){
  soundState(true);prepareSound();if(audio)audio.resume().catch(()=>{});
  resumeScore()
 }
+// 万一进片时微信 JS 桥还没就绪、配乐被拦成静音：桥就绪后自动把配乐接上（同样不需要手动点）
+function wechatRecover(){
+ if(soundChosen||age<0||enabled||!songs[0].muted)return;
+ soundState(true);songs.forEach(s=>s.muted=false);prepareSound();
+ wechatPlay(()=>{if(audio&&audio.state!=='running')audio.resume().catch(()=>{});resumeScore()})
+}
+document.addEventListener('WeixinJSBridgeReady',wechatRecover,false);
+if(window.WeixinJSBridge)wechatRecover();
 document.addEventListener('pointerdown',wakeSound,true);
 // 触屏的用户激活在 pointerup/touchend/click 才生效（pointerdown 时 play() 仍会被浏览器拒绝），所以抬手和点击时再补一次：轻触一下就能开启配乐
 document.addEventListener('pointerup',wakeSound,true);

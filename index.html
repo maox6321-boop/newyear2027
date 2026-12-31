@@ -1246,7 +1246,7 @@ function stage(){
  autoLetterTick();
  lastAge=age
 }
-let tour=null,tourDone=false;
+let tour=null,tourDone=false,manualHold=0;
 function placeDecks(){
  document.querySelectorAll('.deck').forEach((btn,k)=>{
   const [x,y,w]=deck(k);Object.assign(btn.style,{left:x+'px',top:y+'px',width:w+'px',height:w*.65+'px'})
@@ -1264,25 +1264,27 @@ function openLetter(k,auto=false){
 for(let k=0;k<5;k++){
  const btn=document.createElement('button');btn.className='deck';btn.setAttribute('aria-label',k===4?'抽取正中（字幕上方）的祝福星笺':'抽取'+['左上','右上','左下','右下'][k]+'角的祝福星笺');
  btn.onpointerenter=btn.onfocus=()=>deckFocus=k;btn.onpointerleave=btn.onblur=()=>deckFocus=-1;
- // 手动点开任意一张，就从自动翻阅交回手动。
- btn.onclick=()=>{tour=null;tourDone=true;openLetter(k)};
+ // 手动点开任意一张：这张先停留 5 秒，之后片尾自动翻阅接着按时刻表继续（不会因为点了就停掉自动）。
+ btn.onclick=()=>{tour=null;if(!tourDone)manualHold=age+AUTO_LETTER_GAP;openLetter(k)};
  $('#decks').append(btn)
 }
 function closeCard(auto=false){
  if($('#veil').hidden)return;$('#veil').hidden=true;$('nav').inert=$('#decks').inert=false;
  if(auto)return;
- tour=null;tourDone=true;
+ // 手动收起：本档先合上，到下一个时刻点自动翻阅照常继续打开下一张。
+ tour=null;if(!tourDone)manualHold=letterStart()+(Math.floor((age-letterStart())/AUTO_LETTER_GAP)+1)*AUTO_LETTER_GAP;
  $('#decks').children[previousPick%5].focus({preventScroll:true})
 }
 $('#close').onclick=()=>closeCard();$('#veil').onclick=e=>{if(e.target===$('#veil'))closeCard()};
 // 片尾自动开信：片尾字幕成形后 2 秒（37.4s，A 段拍点）自动打开第 1 张（左上角），
 // 之后每封停留 5 秒自动翻到下一封，按固定时刻表推进（37.4 / 42.4 / 47.4 / 52.4 / 57.4s 开，62.4s 收起第 5 张回到片尾）；
 // 配乐继续陪到 B 段最后一句「永恒的天空」，73.82s 重拍起淡出收尾。
-// 中途手动点开或收起任意星笺，就交回手动。
+// 中途手动点开或收起任意星笺只是短暂暂停（manualHold）：手动打开的那张停留 5 秒、手动收起则等到本档结束点，之后自动翻阅照常继续。
 function autoLetterTick(){
  if(phase!=='ending'||tourDone)return;
  const idx=Math.floor((age-letterStart())/AUTO_LETTER_GAP);
  if(idx<0)return;
+ if(age<manualHold)return;
  if(idx>=5){closeCard(true);tour=null;tourDone=true;return}
  if(tour===idx)return;
  if(tour!=null)closeCard(true);
@@ -1302,6 +1304,14 @@ function tryAltMusic(){
  if(musicAltTried||!musicExternal)return false;
  musicAltTried=true;songs[0].src=MUSIC_ALT;songs[0].load();return true
 }
+// 有些手机浏览器（如微信内置的 XWeb）会忽略 <audio preload="auto">，在第一次 load()/play() 之前根本不下配乐；
+// 所以进片等待时若还没收到任何数据，主动 load() 一次把下载踢起来（只踢一次）。
+let musicKicked=false;
+function kickMusic(){
+ if(musicKicked||!musicExternal||!hasTrack(0))return;
+ musicKicked=true;
+ if(songs[0].readyState===0){try{songs[0].load()}catch(e){}}
+}
 function startFilm(){
  if(phase!=='ready')return;
  clearTimeout(autoGoTimer);autoGoTimer=0;
@@ -1309,6 +1319,7 @@ function startFilm(){
  if(hasTrack(0)&&songs[0].readyState<3&&songs[0].error&&!tryAltMusic()){beginFilm();return}
  if(hasTrack(0)&&songs[0].readyState<3){
   if(!musicWaitT0)musicWaitT0=Date.now();
+  kickMusic();
   musicNotice('音乐加载中，马上开始…');
   if(!filmWaitTimer)filmWaitTimer=setInterval(()=>{
    if(!filmWanted||phase!=='ready'){clearInterval(filmWaitTimer);filmWaitTimer=0;return}
@@ -1336,7 +1347,7 @@ $('#go').onclick=startFilm;
 $('#replay').onclick=()=>{
  stopScore();
  phase='ready';age=lastAge=-1;shape=old=null;shells=[];rockets=[];nextFire=0;focused=-1;
- tour=null;tourDone=false;yangLive=false;
+ tour=null;tourDone=false;manualHold=0;yangLive=false;
  document.body.className='';$('main').hidden=$('main').inert=$('#intro').hidden=false;
  $('#decks').hidden=$('#replay').hidden=true;
  $('main').classList.remove('out');$('#live').textContent='';

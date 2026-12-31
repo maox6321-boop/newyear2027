@@ -449,6 +449,8 @@ function playTrack(i,prime=false){
 // 再用“影子播放器”顶替 songs[0]：音量/静音/淡出/烟花侧链压低/时钟对齐等原有逻辑全部照旧。
 // 取配乐用多源竞速：jsDelivr 镜像（国内实测比 github.io 快 4~8 倍）；同源 music.mp3 在镜像都失败时立即加入、或 5 秒后作为并行兜底加入（避免开头的带宽都被 XHR 抢走）。
 const WA_MIRRORS=['https://testingcf.jsdelivr.net/gh/maox6321-boop/newyear2027@main/music.mp3','https://gcore.jsdelivr.net/gh/maox6321-boop/newyear2027@main/music.mp3','https://cdn.jsdelivr.net/gh/maox6321-boop/newyear2027@main/music.mp3'];
+// 是否外链配乐（网页版拆文件版）：提前在这里算好，预热在脚本求值阶段就要用（此时后面那行 const musicExternal 还没执行到）
+const waExternal=!/^data:/i.test(songs[0].getAttribute('src')||'');
 const wa={active:false,trying:false,loading:null,buf:null,dur:0,url:'',gate:null,real:null,node:null,startAt:0,offset:0,playing:false,muted:false,plays:0,playOk:0,playErr:'',err:'',xhr:{},pg:{}};
 function waBlocked(){
  soundState(false);songs.forEach(s=>s.muted=true);
@@ -456,16 +458,6 @@ function waBlocked(){
 }
 function waClearNotice(){clearTimeout(noticeTimer);const el=$('#musicStatus');if(el)el.hidden=true}
 function waAbortLoads(){try{Object.keys(wa.xhr).forEach(u=>{try{wa.xhr[u].abort()}catch(e){}})}catch(e){}}
-let waNoticeT=0,waTryT0=0,waNoticeAt=0;
-function waNoticeStart(){
- if(waNoticeT)return;
- waTryT0=Date.now();waNoticeAt=0;
- waNoticeT=setInterval(()=>{
-  if(!wa.trying||wa.active){clearInterval(waNoticeT);waNoticeT=0;return}
-  const n=Date.now();
-  if(n-waTryT0>=1400&&n-waNoticeAt>=2600){waNoticeAt=n;musicNotice('配乐加载中，马上响起…')}
- },500)
-}
 function waEnsureRunning(ms){
  return new Promise(res=>{
   if(!audio)return res(false);
@@ -525,7 +517,7 @@ function waLoad(){
  if(wa.loading)return wa.loading;
  const real=songs[0];if(!real)return Promise.reject(new Error('no track'));
  const origin=real.currentSrc||real.src||real.getAttribute('src')||'';
- const base=(musicExternal&&/^https?:/i.test(origin))
+ const base=(waExternal&&/^https?:/i.test(origin))
   ?waRace(WA_MIRRORS.slice(),origin,5000).then(r=>{wa.buf=r.buf;wa.url=r.url;return r.buf})
   :waFetch(origin).then(ab=>waDecode(ab)).then(buf=>{wa.buf=buf;wa.url=origin;return buf});
  const p=base.then(buf=>{if(wa.loading===p)wa.loading=null;return buf},e=>{if(wa.loading===p)wa.loading=null;throw e});
@@ -579,7 +571,7 @@ function tryWebAudio(id){
  if(wa.active||wa.trying||!audio||!gains[0]||!enabled||phase!=='film'||document.hidden)return false;
  const real=songs[0];
  if(!real||real===waSong||real.paused===false)return false;
- wa.trying=true;waNoticeStart();
+ wa.trying=true;
  // 先等 AudioContext 跑起来（安卓微信被拒时它本来就是 running，立即通过；普通被拦浏览器 ctx 是 suspended，
  // 800ms 内起不来就说明这里也放不了 WebAudio，直接走「轻触开启配乐」，不再白白下载整首配乐）
  waEnsureRunning(800).then(on=>{
@@ -601,18 +593,36 @@ function tryWebAudio(id){
  return true
 }
 let waPwTimer=0;
-// 预热：只在微信里（UA 含 MicroMessenger）且 AudioContext 已自动运行（安卓微信允许）时，首页一显示就开始竞速取回/解码配乐——
-// 不进片等待、不拖慢进片；进片被微信拦截时，配乐多半已解码好，可立即接着播、几乎无空档。普通浏览器不预热、不额外下载。
+// 预热：安卓微信（UA 含 Android + MicroMessenger）一打开页面、还停在首页「奔赴 2027 · 姐姐元旦快乐」这一屏时，
+// 立刻开始竞速取回并解码配乐——不等进片、不等计时器、不等 AudioContext 状态（decodeAudioData 在 suspended 的 AudioContext 上也能解码，
+// 先把缓冲缓存下来）；进片时若原生 play() 被微信拦下，兜底立刻就有现成的缓冲可播，几乎无空档。
+// iOS 微信（原生走桥能放）与普通浏览器不预热，不额外下载。
 function waPrewarm(){
  if(wa.loading||wa.buf||wa.active||waPwTimer)return;
- if(!/MicroMessenger/i.test(navigator.userAgent))return;
+ const ua=navigator.userAgent||'';
+ if(!/Android/i.test(ua)||!/MicroMessenger/i.test(ua))return;
  try{prepareSound()}catch(e){}
  if(!audio||!gains[0])return;
- const start=()=>{ if(wa.loading||wa.buf||audio.state!=='running')return; if(phase!=='ready'&&!wa.trying)return; waLoad().catch(()=>{}) };
- if(audio.state==='running'){start();return}
- let done=false;const fin=()=>{if(done)return;done=true;start()};
- try{const p=audio.resume();if(p&&p.then)p.then(fin,fin)}catch(e){}
- setTimeout(fin,1400)
+ if(audio.state!=='running'){try{const p=audio.resume();if(p&&p.catch)p.catch(()=>{})}catch(e){}}
+ waLoad().catch(()=>{})
+}
+// 安卓微信：进片前静默等配乐兜底缓冲就绪（最长 6 秒），这样进片第一帧（星尘比心）就能从头放配乐；
+// 等待期间不显示任何“加载中/准备中”文字。就绪/超时/失败后放行，照常进片。
+let waGateTimer=0,waGateT0=0;
+function waGate(){
+ const ua=navigator.userAgent||'';
+ if(!/Android/i.test(ua)||!/MicroMessenger/i.test(ua))return false;
+ if(wa.buf||!wa.loading){
+  if(waGateTimer){clearInterval(waGateTimer);waGateTimer=0}
+  return false
+ }
+ if(!waGateT0)waGateT0=Date.now();
+ if(Date.now()-waGateT0>6000){if(waGateTimer){clearInterval(waGateTimer);waGateTimer=0}return false}
+ if(!waGateTimer)waGateTimer=setInterval(()=>{
+  if(phase!=='ready'||!filmWanted){clearInterval(waGateTimer);waGateTimer=0;return}
+  if(wa.buf||!wa.loading||Date.now()-waGateT0>6000){clearInterval(waGateTimer);waGateTimer=0;startFilm()}
+ },120);
+ return true
 }
 // 诊断面板：仅在链接后加 ?diag=1 时显示在屏幕顶部（排查手机微信里配乐不出声的原因用；平时完全隐藏，不影响画面与声音）
 if(/[?&]diag=1\b/.test(location.search)){
@@ -649,6 +659,7 @@ if(/[?&]diag=1\b/.test(location.search)){
   },400)
  })();
 }
+try{waPrewarm()}catch(e){}
 // 配乐歌词字幕：原曲 LRC 时间轴映射到剪辑时间。A 段（原曲 1:00.5–1:45 = 0–44.5s，orig = clip + 60.5，
 // 开头保留了「跨年的烟火 绽放天空」整句）；44.5s 起进入 B 段（原曲 3:16–4:16 = 44.5–104.5s，orig = clip + 151.5）。
 // 片尾配乐 73.82s 起淡出、76.62s 停，字幕一直跟到最后一句「永恒的天空」（73.04s 起，唱完约 73.35s，随配乐停一起消失）。
@@ -1536,15 +1547,14 @@ function startFilm(){
  if(phase!=='ready')return;
  clearTimeout(autoGoTimer);autoGoTimer=0;
  filmWanted=true;
+ if(waGate())return;
  if(hasTrack(0)&&songs[0].readyState<3&&songs[0].error&&!tryAltMusic()){beginFilm();return}
  if(hasTrack(0)&&songs[0].readyState<3){
   if(!musicWaitT0)musicWaitT0=Date.now();
   kickMusic();
-  musicNotice('音乐加载中，马上开始…');
   if(!filmWaitTimer)filmWaitTimer=setInterval(()=>{
    if(!filmWanted||phase!=='ready'){clearInterval(filmWaitTimer);filmWaitTimer=0;return}
-   if(songs[0].readyState<2&&Date.now()-musicWaitT0>9000)tryAltMusic();
-   musicNotice('音乐加载中，马上开始…')
+   if(songs[0].readyState<2&&Date.now()-musicWaitT0>9000)tryAltMusic()
   },2500);
   return
  }
@@ -1644,7 +1654,6 @@ document.documentElement.classList.add('started');
 requestAnimationFrame(()=>requestAnimationFrame(()=>{
  layout();meteors=[[-.46,W*.47,-.05,3.35],[-.78,W*.969,.043,3.72]];nextMeteor=4;
  armAutoGo();
- setTimeout(waPrewarm,300);
  requestAnimationFrame(frame)
 }))
 })();

@@ -102,7 +102,19 @@ nav{right:5%}
 </head>
 <body>
 <canvas id="sky" aria-hidden="true"></canvas>
-<div id="previewHelp" role="status"><strong>奔赴 2027</strong>如果一直停在这里，说明当前窗口未能启动动画。请保存 HTML 文件，用手机浏览器打开，并允许网页运行 JavaScript。</div>
+<div id="previewHelp" role="status"><strong>奔赴 2027</strong><span id="helpMsg">正在加载动画…</span></div>
+<script>
+// 启动看门狗（只用 ES5，紧跟兜底提示，下载慢时也能先显示）：主脚本若语法报错/抛错/超时未启动，把原因显示出来
+(function(){
+ var d=document,msg=d.getElementById('helpMsg');
+ function started(){return d.documentElement.className.indexOf('started')>=0}
+ function fail(t){if(!started())msg.innerHTML=t}
+ window.addEventListener('error',function(e){if(started())return;var m=(e&&e.message)||(e&&e.error&&e.error.message)||'';fail('启动失败：'+(m?m.replace(/</g,'&lt;'):'脚本错误')+'<br>请刷新重试，或用手机系统浏览器打开。')},false);
+ window.addEventListener('unhandledrejection',function(e){if(started())return;var m=(e&&e.reason&&e.reason.message)||'';fail('启动失败：'+(m?m.replace(/</g,'&lt;'):'脚本错误')+'<br>请刷新重试，或用手机系统浏览器打开。')},false);
+ setTimeout(function(){fail('正在加载动画…（网络较慢时首次打开可能要十几秒，请稍候）')},6000);
+ setTimeout(function(){fail('加载超时：请刷新重试；若一直停在这里，请用手机系统浏览器打开，或保存 HTML 文件后打开，并允许网页运行 JavaScript。')},20000);
+})();
+</script>
 <main>
 <section id="intro">
 <h1 aria-label="奔赴 2027"><canvas id="logo" width="1480" height="328"></canvas></h1>
@@ -535,6 +547,7 @@ function wakeSound(e){
 document.addEventListener('pointerdown',wakeSound,true);
 // 触屏的用户激活在 pointerup/touchend/click 才生效（pointerdown 时 play() 仍会被浏览器拒绝），所以抬手和点击时再补一次：轻触一下就能开启配乐
 document.addEventListener('pointerup',wakeSound,true);
+document.addEventListener('touchend',wakeSound,true);
 document.addEventListener('click',wakeSound,true);
 document.addEventListener('keydown',wakeSound,true);
 // 爱心烟花音效（整段 2.5s，base64 mp3 内嵌在本页；页面与成片 mp4 用同一段声音，不再是现场合成）：
@@ -803,7 +816,7 @@ function caption(key,lines,size,start,span,numeric=false,cy=H*.488){
   for(let i=0;i<pts.length*quality;i++){
    const a=pts[i],v=smooth(p*(1.4-a[5]*.39)),b=old&&key!=='final'?old.pts[i%old.pts.length]:null;
    const dist=S*(.31+.72*a[5]),ang=a[4]+1.23*(1-v),spread=sin(v*PI)*S*(numeric?.13:.29)*a[5];
-   const x=mix(b?b[0]:cos(ang)*dist,a[0],v)+cos(ang)*spread,y=mix(b?b[1]+(old.cy??H*.488)-cy:sin(ang)*dist,a[1],v)+sin(ang)*spread;
+   const x=mix(b?b[0]:cos(ang)*dist,a[0],v)+cos(ang)*spread,y=mix(b?b[1]+(old.cy==null?H*.488:old.cy)-cy:sin(ang)*dist,a[1],v)+sin(ang)*spread;
    spark(g,x,y,2.2+a[3]*2.5,a[2],(1-q*.84)*(.35+.52*a[5])*(b?1:clamp(p*4)))
   }
  }
@@ -896,7 +909,7 @@ function yangScene(){
  if(!yangShape){yangShape=sampleYang(L);yangFrom=shape&&shape.key==='final'?shape:null}
  if(!yangLive){yangLive=true;$('#live').textContent=YANG_TITLE+' '+YANG_LINES.join(' ')+' '+YANG_EXTRA}
  // 与 caption 同一套画法：前 1.6s 粒子从「姐姐2027 元旦快乐」的星尘位置聚拢成字（p<1 时画粒子，p≥.74 后字模完全显现），之后字模 + 闪烁光点常驻
- const p=clamp(t/1.6),cy=L.blockMid,sh=yangShape,old=yangFrom,oy=old?((old.cy??H*.488)-cy):0;
+ const p=clamp(t/1.6),cy=L.blockMid,sh=yangShape,old=yangFrom,oy=old?((old.cy==null?H*.488:old.cy)-cy):0;
  g.save();g.translate(W*.5,cy);g.globalCompositeOperation='lighter';
  const q=smooth((p-.48)*2);
  if(q>0){
@@ -1351,10 +1364,12 @@ function frame(now){
  }
  requestAnimationFrame(frame)
 }
-layout();meteors=[[-.46,W*.47,-.05,3.35],[-.78,W*.969,.043,3.72]];nextMeteor=4;
 document.documentElement.classList.add('started');
-armAutoGo();
-requestAnimationFrame(frame)
+requestAnimationFrame(()=>requestAnimationFrame(()=>{
+ layout();meteors=[[-.46,W*.47,-.05,3.35],[-.78,W*.969,.043,3.72]];nextMeteor=4;
+ armAutoGo();
+ requestAnimationFrame(frame)
+}))
 })();
 </script>
 </body>

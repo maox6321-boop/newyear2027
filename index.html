@@ -433,14 +433,149 @@ function playTrack(i,prime=false){
   if(!pending)return;
   pending.then(()=>{
    if(id===runID&&prime&&age<T.heart){song.pause();song.currentTime=0}
+   else if(id===runID&&i===0&&!prime)setTimeout(()=>{if(id===runID&&phase==='film'&&enabled&&!wa.active&&!wa.trying&&songs[0]===song&&song.paused&&!document.hidden&&age>=0&&age<musicStopAt())tryWebAudio(id)},420)
   }).catch(e=>{
    if(id!==runID||e.name==='AbortError'||prime)return;
    if(e.name==='NotAllowedError'){
-    soundState(false);songs.forEach(s=>s.muted=true);
-    musicNotice('轻触屏幕任意处，开启配乐')
+    if(i===0){if(wa.trying&&!wa.active)return;if(tryWebAudio(id))return}
+    waBlocked()
    }else musicNotice(''+songTitles[i]+'无法播放，请使用可播放的音频文件')
   })
  })
+}
+// ===== WebAudio 兜底：安卓微信（XWeb）禁止无手势 HTMLAudioElement.play()（NotAllowedError），但允许 AudioContext 自动运行。
+// 被拦时把配乐取回、decodeAudioData 解码，用 AudioBufferSourceNode 经原来的 gains[0] 从当前影片进度接着播，
+// 再用“影子播放器”顶替 songs[0]：音量/静音/淡出/烟花侧链压低/时钟对齐等原有逻辑全部照旧。
+const wa={active:false,trying:false,loading:null,buf:null,dur:0,url:'',gate:null,real:null,node:null,startAt:0,offset:0,playing:false,muted:false};
+function waBlocked(){
+ soundState(false);songs.forEach(s=>s.muted=true);
+ musicNotice('轻触屏幕任意处，开启配乐')
+}
+function waEnsureRunning(ms){
+ return new Promise(res=>{
+  if(!audio)return res(false);
+  if(audio.state==='running')return res(true);
+  let done=false;const fin=()=>{if(done)return;done=true;res(!!audio&&audio.state==='running')};
+  try{const p=audio.resume();if(p&&p.then)p.then(fin,fin)}catch(e){}
+  setTimeout(fin,ms||800)
+ })
+}
+function waFetch(url){
+ return new Promise((res,rej)=>{
+  if(/^data:/i.test(url)){
+   try{const i=url.indexOf(','),b=atob(url.slice(i+1)),u=new Uint8Array(b.length);for(let k=0;k<b.length;k++)u[k]=b.charCodeAt(k);res(u.buffer)}catch(e){rej(e)}
+   return
+  }
+  try{
+   const x=new XMLHttpRequest();x.open('GET',url,true);x.responseType='arraybuffer';
+   x.onload=()=>{const ok=x.status===200||x.status===206||(x.status===0&&!!x.response);ok?res(x.response):rej(new Error('HTTP '+x.status))};
+   x.onerror=()=>rej(new Error('network'));x.onabort=()=>rej(new Error('abort'));x.send()
+  }catch(e){rej(e)}
+ })
+}
+function waDecode(ab){
+ return new Promise((res,rej)=>{
+  let done=false;const ok=b=>{if(!done&&b){done=true;res(b)}},bad=e=>{if(!done){done=true;rej(e||new Error('decode'))}};
+  try{const p=audio.decodeAudioData(ab,ok,bad);if(p&&p.then)p.then(ok,bad)}catch(e){bad(e)}
+ })
+}
+function waLoad(){
+ if(wa.buf)return Promise.resolve(wa.buf);
+ if(wa.loading)return wa.loading;
+ const real=songs[0];if(!real)return Promise.reject(new Error('no track'));
+ const url=real.currentSrc||real.src||real.getAttribute('src')||'';
+ let chain=waFetch(url).then(ab=>waDecode(ab)).then(buf=>{wa.buf=buf;wa.url=url;return buf});
+ if(musicExternal)chain=chain.catch(()=>{if(url===MUSIC_ALT)throw new Error('alt same');return waFetch(MUSIC_ALT).then(ab=>waDecode(ab)).then(buf=>{wa.buf=buf;wa.url=MUSIC_ALT;return buf})});
+ const p=chain.then(buf=>{if(wa.loading===p)wa.loading=null;return buf},e=>{if(wa.loading===p)wa.loading=null;throw e});
+ p.catch(()=>{});
+ wa.loading=p;
+ return p
+}
+function waStop(){
+ const n=wa.node;wa.node=null;wa.playing=false;
+ if(n){try{n.onended=null;n.stop()}catch(e){}}
+}
+function waStart(){
+ if(!wa.buf||!audio)return;
+ waStop();
+ const d=wa.buf.duration||0,off=Math.max(0,Math.min(wa.offset,Math.max(0,d-.05)));
+ const node=audio.createBufferSource();node.buffer=wa.buf;node.connect(wa.gate);
+ node.start(0,off);
+ wa.node=node;wa.startAt=audio.currentTime+.015;wa.offset=off;wa.playing=true;
+ node.onended=()=>{if(wa.node===node){wa.node=null;wa.playing=false;wa.offset=Math.min(d,off+Math.max(0,audio.currentTime-wa.startAt))}}
+}
+const waSong={
+ get src(){return wa.url||''},set src(v){wa.url=v},
+ get currentSrc(){return wa.url||''},
+ get currentTime(){if(!wa.active)return 0;if(wa.playing&&audio){const t=wa.offset+Math.max(0,audio.currentTime-wa.startAt);return Math.max(0,Math.min(t,wa.dur||t))}return wa.offset},
+ set currentTime(v){if(!wa.active)return;v=Math.max(0,Math.min(+v||0,Math.max(0,(wa.dur||0)-.02)));if(wa.playing){waStop();wa.offset=v;waStart()}else wa.offset=v},
+ get duration(){return wa.dur||NaN},
+ get paused(){return !wa.playing},
+ get readyState(){return wa.active&&wa.buf?4:0},
+ get muted(){return wa.muted},
+ set muted(v){wa.muted=!!v;if(wa.gate&&audio){try{wa.gate.gain.setValueAtTime(wa.muted?0:1,audio.currentTime)}catch(e){wa.gate.gain.value=wa.muted?0:1}}},
+ get volume(){return 1},set volume(v){},
+ get error(){return null},
+ play(){if(!wa.active||!wa.buf)return Promise.resolve();if(!wa.playing){if(audio.state!=='running'){try{const p=audio.resume();if(p&&p.catch)p.catch(()=>{})}catch(e){}}waStart()}return Promise.resolve()},
+ pause(){if(wa.active&&wa.playing){const t=waSong.currentTime;waStop();wa.offset=t}},
+ load(){},addEventListener(){},removeEventListener(){},
+ hasAttribute(n){return n==='src'},
+ getAttribute(n){return n==='src'?(wa.url||''):null},
+};
+function waAttach(buf){
+ const real=songs[0];
+ const gate=audio.createGain();gate.gain.value=real&&real.muted?0:1;gate.connect(gains[0]);
+ wa.gate=gate;wa.real=real;wa.buf=buf;wa.dur=buf.duration||0;wa.muted=!!(real&&real.muted);
+ wa.node=null;wa.playing=false;wa.offset=0;wa.active=true;
+ try{if(real){real.muted=true;real.pause()}}catch(e){}
+ songs[0]=waSong;
+ wa.offset=Math.min(Math.max(0,age+.03),Math.max(0,wa.dur-.1));
+ waStart()
+}
+function tryWebAudio(id){
+ if(wa.active||wa.trying||!audio||!gains[0]||!enabled||phase!=='film'||document.hidden)return false;
+ const real=songs[0];
+ if(!real||real===waSong||real.paused===false)return false;
+ wa.trying=true;
+ const running=waEnsureRunning(800);
+ const loaded=waLoad();
+ Promise.all([running,loaded]).then(r=>{
+  wa.trying=false;
+  const on=r[0],buf=r[1];
+  if(id!==runID||wa.active||phase!=='film'||!enabled||songs[0]!==real||!real.paused)return;
+  if(!on||!buf||audio.state!=='running'){waBlocked();return}
+  if(age>=musicStopAt())return
+  waAttach(buf)
+ },()=>{
+  wa.trying=false;
+  if(id!==runID||wa.active||phase!=='film'||!enabled||songs[0]!==real||!real.paused)return;
+  waBlocked()
+ });
+ return true
+}
+let waPwTimer=0;
+function waBuffered(){
+ const s=songs[0];if(!s||s===waSong)return false;
+ try{if(!s.duration||!isFinite(s.duration))return false;const b=s.buffered;return !!(b&&b.length&&b.end(b.length-1)>=s.duration-.25)}catch(e){return false}
+}
+// 预热：只在「外链配乐已经被 <audio> 整首缓冲完」或「配乐内嵌在页面里（data:，不占网络）」时，且 AudioContext 已自动运行（安卓微信允许）时，
+// 才提前把配乐取回并解码好；这样不跟 <audio> 抢带宽（不会拖慢进片），进片被微信拦截时可立即接着播、几乎无空档。
+function waPrewarm(){
+ if(wa.loading||wa.buf||wa.active||waPwTimer)return;
+ try{prepareSound()}catch(e){}
+ if(!audio||!gains[0])return;
+ const tick=()=>{
+  waPwTimer=0;
+  if(wa.loading||wa.buf||wa.active)return;
+  if(phase!=='ready'&&!wa.trying)return;
+  if(phase==='ready'&&musicExternal&&!waBuffered()){waPwTimer=setTimeout(tick,250);return}
+  const start=()=>{ if(wa.loading||wa.buf||audio.state!=='running')return; if(phase!=='ready'&&!wa.trying)return; waLoad().catch(()=>{}) };
+  if(audio.state==='running'){start();return}
+  let done=false;const fin=()=>{if(done)return;done=true;start()};
+  try{const p=audio.resume();if(p&&p.then)p.then(fin,fin)}catch(e){}
+  setTimeout(fin,1400)
+ };
+ tick()
 }
 // 配乐歌词字幕：原曲 LRC 时间轴映射到剪辑时间。A 段（原曲 1:00.5–1:45 = 0–44.5s，orig = clip + 60.5，
 // 开头保留了「跨年的烟火 绽放天空」整句）；44.5s 起进入 B 段（原曲 3:16–4:16 = 44.5–104.5s，orig = clip + 151.5）。
@@ -549,7 +684,11 @@ soundButton.onclick=()=>{
 };
 // 首页自动进入动画时没有点击手势，浏览器可能拦截配乐；之后轻触/按键任意一次就把配乐从当前进度补上。
 function wakeSound(e){
- if(enabled||soundChosen||phase==='ready')return;
+ if(phase==='ready'||soundChosen)return;
+ if(enabled){
+  if(wa.trying&&!wa.active&&phase==='film'&&!document.hidden&&songs[0]&&songs[0]!==waSong&&songs[0].paused){if(audio)audio.resume().catch(()=>{});resumeScore()}
+  return
+ }
  if(e&&e.target&&e.target.closest&&e.target.closest('#sound'))return;
  soundState(true);prepareSound();if(audio)audio.resume().catch(()=>{});
  resumeScore()
@@ -1424,6 +1563,7 @@ document.documentElement.classList.add('started');
 requestAnimationFrame(()=>requestAnimationFrame(()=>{
  layout();meteors=[[-.46,W*.47,-.05,3.35],[-.78,W*.969,.043,3.72]];nextMeteor=4;
  armAutoGo();
+ setTimeout(waPrewarm,300);
  requestAnimationFrame(frame)
 }))
 })();

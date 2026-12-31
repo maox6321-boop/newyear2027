@@ -1,8 +1,11 @@
 # 奔赴 2027 · 元旦祝福星河
 
-给姐姐的 2027 新年祝福：单文件星空动画（`index.html`，配乐与音效全部内嵌、无需联网），
-基于 GitHub 开源项目 qyjnyy/new-year-2027（MIT）本地改写。
+送给姐姐的 2027 新年祝福：单文件星空动画《寂寞烟火》配乐版 + 结尾小羊星尘场景。
 
-打开方式：手机/电脑浏览器访问 https://maox6321-boop.github.io/newyear2027/
+- 在线访问：https://maox6321-boop.github.io/newyear2027/
+- 网页版文件：`index.html`（页面，约 150KB，打开快）+ `music.mp3`（配乐，边下边播）
+- 桌面离线单文件版（配乐内嵌，可断网打开）：见桌面 `新年祝福_2027/奔赴2027·元旦祝福星河.html`
 
-> 公开页面，拿着网址的人都能看到；如不想公开可以随时把仓库设为私有或删除。
+基于 GitHub 开源项目 [qyjnyy/new-year-2027](https://github.com/qyjnyy/new-year-2027)（MIT License）修改。
+
+本仓库为公开页面，请勿提交隐私信息。

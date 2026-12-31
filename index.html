@@ -422,7 +422,7 @@ function setLevel(i,level){
 let inWechatGrant=false;
 function wechatPlay(fn){
  const w=window.WeixinJSBridge;
- if(inWechatGrant||!w||typeof w.invoke!=='function')return fn();
+ if(inWechatGrant||!w||typeof w.invoke!=='function'||/Android/i.test(navigator.userAgent))return fn();
  try{w.invoke('getNetworkType',{},()=>{const prev=inWechatGrant;inWechatGrant=true;try{fn()}finally{inWechatGrant=prev}})}catch(e){fn()}
 }
 function playTrack(i,prime=false){
@@ -432,7 +432,7 @@ function playTrack(i,prime=false){
   wa.plays++;const pending=song.play();
   if(!pending)return;
   pending.then(()=>{
-   wa.playOk++;if(id===runID&&prime&&age<T.heart){song.pause();song.currentTime=0}
+   wa.playOk++;if(i===0&&wa.trying&&!wa.active)waAbortLoads();if(id===runID&&prime&&age<T.heart){song.pause();song.currentTime=0}
    else if(id===runID&&i===0&&!prime)setTimeout(()=>{if(id===runID&&phase==='film'&&enabled&&!wa.active&&!wa.trying&&songs[0]===song&&song.paused&&!document.hidden&&age>=0&&age<musicStopAt())tryWebAudio(id)},420)
   }).catch(e=>{
    if(id!==runID||e.name==='AbortError'||prime)return;
@@ -447,10 +447,24 @@ function playTrack(i,prime=false){
 // ===== WebAudio 兜底：安卓微信（XWeb）禁止无手势 HTMLAudioElement.play()（NotAllowedError），但允许 AudioContext 自动运行。
 // 被拦时把配乐取回、decodeAudioData 解码，用 AudioBufferSourceNode 经原来的 gains[0] 从当前影片进度接着播，
 // 再用“影子播放器”顶替 songs[0]：音量/静音/淡出/烟花侧链压低/时钟对齐等原有逻辑全部照旧。
-const wa={active:false,trying:false,loading:null,buf:null,dur:0,url:'',gate:null,real:null,node:null,startAt:0,offset:0,playing:false,muted:false,plays:0,playOk:0,playErr:'',err:'',};
+// 取配乐用多源竞速：jsDelivr 镜像（国内实测比 github.io 快 4~8 倍）；同源 music.mp3 在镜像都失败时立即加入、或 5 秒后作为并行兜底加入（避免开头的带宽都被 XHR 抢走）。
+const WA_MIRRORS=['https://testingcf.jsdelivr.net/gh/maox6321-boop/newyear2027@main/music.mp3','https://gcore.jsdelivr.net/gh/maox6321-boop/newyear2027@main/music.mp3','https://cdn.jsdelivr.net/gh/maox6321-boop/newyear2027@main/music.mp3'];
+const wa={active:false,trying:false,loading:null,buf:null,dur:0,url:'',gate:null,real:null,node:null,startAt:0,offset:0,playing:false,muted:false,plays:0,playOk:0,playErr:'',err:'',xhr:{},pg:{}};
 function waBlocked(){
  soundState(false);songs.forEach(s=>s.muted=true);
  musicNotice('轻触屏幕任意处，开启配乐')
+}
+function waClearNotice(){clearTimeout(noticeTimer);const el=$('#musicStatus');if(el)el.hidden=true}
+function waAbortLoads(){try{Object.keys(wa.xhr).forEach(u=>{try{wa.xhr[u].abort()}catch(e){}})}catch(e){}}
+let waNoticeT=0,waTryT0=0,waNoticeAt=0;
+function waNoticeStart(){
+ if(waNoticeT)return;
+ waTryT0=Date.now();waNoticeAt=0;
+ waNoticeT=setInterval(()=>{
+  if(!wa.trying||wa.active){clearInterval(waNoticeT);waNoticeT=0;return}
+  const n=Date.now();
+  if(n-waTryT0>=1400&&n-waNoticeAt>=2600){waNoticeAt=n;musicNotice('配乐加载中，马上响起…')}
+ },500)
 }
 function waEnsureRunning(ms){
  return new Promise(res=>{
@@ -468,9 +482,14 @@ function waFetch(url){
    return
   }
   try{
-   const x=new XMLHttpRequest();x.open('GET',url,true);x.responseType='arraybuffer';
-   x.onload=()=>{const ok=x.status===200||x.status===206||(x.status===0&&!!x.response);ok?res(x.response):rej(new Error('HTTP '+x.status))};
-   x.onerror=()=>rej(new Error('network'));x.onabort=()=>rej(new Error('abort'));x.send()
+   const x=new XMLHttpRequest();x.open('GET',url,true);x.responseType='arraybuffer';x.timeout=45000;
+   const fin=()=>{if(wa.xhr[url]===x)delete wa.xhr[url]};
+   x.onprogress=e=>{wa.pg[url]=(e&&e.loaded)||0};
+   x.onload=()=>{fin();const ok=x.status===200||x.status===206||(x.status===0&&!!x.response);if(ok){wa.pg[url]=x.response.byteLength;res(x.response)}else rej(new Error('HTTP '+x.status))};
+   x.onerror=()=>{fin();rej(new Error('network'))};
+   x.onabort=()=>{fin();rej(new Error('abort'))};
+   x.ontimeout=()=>{fin();rej(new Error('timeout'))};
+   wa.xhr[url]=x;x.send()
   }catch(e){rej(e)}
  })
 }
@@ -480,14 +499,36 @@ function waDecode(ab){
   try{const p=audio.decodeAudioData(ab,ok,bad);if(p&&p.then)p.then(ok,bad)}catch(e){bad(e)}
  })
 }
+// 多源竞速：先取回且解码成功的源胜出，其它请求中止；lateUrl（同源）在镜像都快失败时立即加入，或 lateMs 后作为并行兜底加入
+function waRace(urls,lateUrl,lateMs){
+ return new Promise((res,rej)=>{
+  let done=false,alive=0,lateStarted=!lateUrl,msgs=[];
+  const startLate=()=>{if(lateStarted||done)return;lateStarted=true;launch(lateUrl)};
+  const launch=(u)=>{
+   alive++;
+   waFetch(u).then(ab=>waDecode(ab)).then(buf=>{
+    if(done)return;done=true;res({buf:buf,url:u});
+    try{Object.keys(wa.xhr).forEach(k=>{if(k!==u){try{wa.xhr[k].abort()}catch(e){}}})}catch(e){}
+   },e=>{
+    if(done)return;
+    msgs.push(String((e&&e.message)||e));alive--;
+    if(alive<=0){done=true;rej(new Error(msgs.join('|')));return}
+    if(lateUrl&&!lateStarted&&alive<=1)startLate()
+   })
+  };
+  urls.forEach(launch);
+  if(lateUrl)setTimeout(startLate,lateMs||5000)
+ })
+}
 function waLoad(){
  if(wa.buf)return Promise.resolve(wa.buf);
  if(wa.loading)return wa.loading;
  const real=songs[0];if(!real)return Promise.reject(new Error('no track'));
- const url=real.currentSrc||real.src||real.getAttribute('src')||'';
- let chain=waFetch(url).then(ab=>waDecode(ab)).then(buf=>{wa.buf=buf;wa.url=url;return buf});
- if(musicExternal)chain=chain.catch(()=>{if(url===MUSIC_ALT)throw new Error('alt same');return waFetch(MUSIC_ALT).then(ab=>waDecode(ab)).then(buf=>{wa.buf=buf;wa.url=MUSIC_ALT;return buf})});
- const p=chain.then(buf=>{if(wa.loading===p)wa.loading=null;return buf},e=>{if(wa.loading===p)wa.loading=null;throw e});
+ const origin=real.currentSrc||real.src||real.getAttribute('src')||'';
+ const base=(musicExternal&&/^https?:/i.test(origin))
+  ?waRace(WA_MIRRORS.slice(),origin,5000).then(r=>{wa.buf=r.buf;wa.url=r.url;return r.buf})
+  :waFetch(origin).then(ab=>waDecode(ab)).then(buf=>{wa.buf=buf;wa.url=origin;return buf});
+ const p=base.then(buf=>{if(wa.loading===p)wa.loading=null;return buf},e=>{if(wa.loading===p)wa.loading=null;throw e});
  p.catch(()=>{});
  wa.loading=p;
  return p
@@ -524,6 +565,7 @@ const waSong={
  getAttribute(n){return n==='src'?(wa.url||''):null},
 };
 function waAttach(buf){
+ waClearNotice();
  const real=songs[0];
  const gate=audio.createGain();gate.gain.value=real&&real.muted?0:1;gate.connect(gains[0]);
  wa.gate=gate;wa.real=real;wa.buf=buf;wa.dur=buf.duration||0;wa.muted=!!(real&&real.muted);
@@ -537,47 +579,40 @@ function tryWebAudio(id){
  if(wa.active||wa.trying||!audio||!gains[0]||!enabled||phase!=='film'||document.hidden)return false;
  const real=songs[0];
  if(!real||real===waSong||real.paused===false)return false;
- wa.trying=true;
- const running=waEnsureRunning(800);
- const loaded=waLoad();
- Promise.all([running,loaded]).then(r=>{
-  wa.trying=false;
-  const on=r[0],buf=r[1];
-  if(id!==runID||wa.active||phase!=='film'||!enabled||songs[0]!==real||!real.paused)return;
-  if(!on||!buf||audio.state!=='running'){wa.err='notrun:'+(audio?audio.state:'-')+'/'+(on?'T':'F')+'/'+(buf?'T':'F');waBlocked();return}
-  if(age>=musicStopAt())return
-  try{waAttach(buf)}catch(e){wa.err='attach:'+String(e&&e.message||e)}
- },e=>{
-  wa.trying=false;
-  if(id!==runID||wa.active||phase!=='film'||!enabled||songs[0]!==real||!real.paused)return;
-  wa.err='load:'+String(e&&e.message||e);
-  waBlocked()
+ wa.trying=true;waNoticeStart();
+ // 先等 AudioContext 跑起来（安卓微信被拒时它本来就是 running，立即通过；普通被拦浏览器 ctx 是 suspended，
+ // 800ms 内起不来就说明这里也放不了 WebAudio，直接走「轻触开启配乐」，不再白白下载整首配乐）
+ waEnsureRunning(800).then(on=>{
+  if(id!==runID||wa.active||phase!=='film'||!enabled||songs[0]!==real||!real.paused){wa.trying=false;waClearNotice();return}
+  if(!on){wa.trying=false;wa.err='notrun:'+(audio?audio.state:'-');waBlocked();return}
+  waLoad().then(buf=>{
+   wa.trying=false;
+   if(id!==runID||wa.active||phase!=='film'||!enabled||songs[0]!==real||!real.paused){waClearNotice();return}
+   if(!buf||audio.state!=='running'){wa.err='notrun2:'+(audio?audio.state:'-');waBlocked();return}
+   if(age>=musicStopAt()){waClearNotice();return}
+   try{waAttach(buf)}catch(e){wa.err='attach:'+String(e&&e.message||e)}
+  },e=>{
+   wa.trying=false;
+   if(id!==runID||wa.active||phase!=='film'||!enabled||songs[0]!==real||!real.paused){waClearNotice();return}
+   wa.err='load:'+String(e&&e.message||e);
+   waBlocked()
+  })
  });
  return true
 }
 let waPwTimer=0;
-function waBuffered(){
- const s=songs[0];if(!s||s===waSong)return false;
- try{if(!s.duration||!isFinite(s.duration))return false;const b=s.buffered;return !!(b&&b.length&&b.end(b.length-1)>=s.duration-.25)}catch(e){return false}
-}
-// 预热：只在「外链配乐已经被 <audio> 整首缓冲完」或「配乐内嵌在页面里（data:，不占网络）」时，且 AudioContext 已自动运行（安卓微信允许）时，
-// 才提前把配乐取回并解码好；这样不跟 <audio> 抢带宽（不会拖慢进片），进片被微信拦截时可立即接着播、几乎无空档。
+// 预热：只在微信里（UA 含 MicroMessenger）且 AudioContext 已自动运行（安卓微信允许）时，首页一显示就开始竞速取回/解码配乐——
+// 不进片等待、不拖慢进片；进片被微信拦截时，配乐多半已解码好，可立即接着播、几乎无空档。普通浏览器不预热、不额外下载。
 function waPrewarm(){
  if(wa.loading||wa.buf||wa.active||waPwTimer)return;
+ if(!/MicroMessenger/i.test(navigator.userAgent))return;
  try{prepareSound()}catch(e){}
  if(!audio||!gains[0])return;
- const tick=()=>{
-  waPwTimer=0;
-  if(wa.loading||wa.buf||wa.active)return;
-  if(phase!=='ready'&&!wa.trying)return;
-  if(phase==='ready'&&musicExternal&&!waBuffered()){waPwTimer=setTimeout(tick,250);return}
-  const start=()=>{ if(wa.loading||wa.buf||audio.state!=='running')return; if(phase!=='ready'&&!wa.trying)return; waLoad().catch(()=>{}) };
-  if(audio.state==='running'){start();return}
-  let done=false;const fin=()=>{if(done)return;done=true;start()};
-  try{const p=audio.resume();if(p&&p.then)p.then(fin,fin)}catch(e){}
-  setTimeout(fin,1400)
- };
- tick()
+ const start=()=>{ if(wa.loading||wa.buf||audio.state!=='running')return; if(phase!=='ready'&&!wa.trying)return; waLoad().catch(()=>{}) };
+ if(audio.state==='running'){start();return}
+ let done=false;const fin=()=>{if(done)return;done=true;start()};
+ try{const p=audio.resume();if(p&&p.then)p.then(fin,fin)}catch(e){}
+ setTimeout(fin,1400)
 }
 // 诊断面板：仅在链接后加 ?diag=1 时显示在屏幕顶部（排查手机微信里配乐不出声的原因用；平时完全隐藏，不影响画面与声音）
 if(/[?&]diag=1\b/.test(location.search)){
@@ -598,6 +633,7 @@ if(/[?&]diag=1\b/.test(location.search)){
     const rl=(songs[0]&&songs[0]!==waSong)?songs[0]:wa.real;
     let bufEnd=0,bufDur=0;try{if(rl&&rl.buffered&&rl.buffered.length){bufEnd=rl.buffered.end(rl.buffered.length-1);bufDur=isFinite(rl.duration)?rl.duration:0}}catch(e){}
     const ms=$('#musicStatus');
+    const dl=Object.keys(wa.pg).map(k=>{const h=(String(k).split('/')[2]||k);return h.split('.')[0]+':'+Math.round((wa.pg[k]||0)/1024)+'k'}).join(' ')||'-';
     box.textContent=[
      '[diag] '+new Date().toLocaleTimeString()+' phase='+phase+' age='+(age>=0?age.toFixed(2):age)+' enabled='+T(enabled)+' hidden='+T(document.hidden),
      'bridge='+T(!!window.WeixinJSBridge)+' jbReady='+T(jb),
@@ -605,6 +641,7 @@ if(/[?&]diag=1\b/.test(location.search)){
      'ctx='+(audio?audio.state:'none')+' sr='+(audio?audio.sampleRate:'-')+' ct='+(audio?audio.currentTime.toFixed(2):'-')+' rate='+rate.toFixed(2),
      'play calls='+wa.plays+' ok='+wa.playOk+' err='+(wa.playErr||'-'),
      'wa act='+T(wa.active)+' try='+T(wa.trying)+' buf='+T(!!wa.buf)+' load='+T(!!wa.loading)+' play='+T(wa.playing)+' off='+wa.offset.toFixed(2)+' cur='+(wa.active?waSong.currentTime.toFixed(2):'-')+' gate='+(wa.gate?wa.gate.gain.value:'-')+' err='+(wa.err||'-'),
+     'dl='+dl+' wurl='+(wa.url?String(wa.url).split('/')[2]:'-'),
      'g0='+(gains[0]?gains[0].gain.value.toFixed(2):'-')+' real muted='+(rl?T(rl.muted):'-')+' paused='+(rl?T(rl.paused):'-')+' rs='+(rl?rl.readyState:'-')+' at='+(rl&&rl!==songs[0]?rl.currentTime.toFixed(2):'-')+' buf='+bufEnd.toFixed(1)+'/'+bufDur.toFixed(1)+' src='+String((rl&&(rl.currentSrc||rl.src))||'').slice(-20),
      'rms='+(rms<0?'-':rms.toFixed(4))+' peak='+(peak<0?'-':peak.toFixed(3))+(tapErr?' tapErr='+tapErr:'')+' notice='+(ms&&!ms.hidden?ms.textContent:'-'),
     ].join('\n');
@@ -721,11 +758,20 @@ soundButton.onclick=()=>{
 function wakeSound(e){
  if(phase==='ready'||soundChosen)return;
  if(enabled){
-  if(wa.trying&&!wa.active&&phase==='film'&&!document.hidden&&songs[0]&&songs[0]!==waSong&&songs[0].paused){if(audio)audio.resume().catch(()=>{});resumeScore()}
+  const s=songs[0];
+  if(!wa.active&&phase==='film'&&!document.hidden&&s&&s!==waSong&&age>=0&&age<musicStopAt()&&(s.paused||s.readyState<2)){
+   if(audio)audio.resume().catch(()=>{});
+   if(age<MUSIC_FADE_AT)setLevel(0,MUSIC_BASE);
+   try{if(!s.paused)s.pause()}catch(err){}
+   if(s.duration)s.currentTime=Math.min(age,MUSIC_FADE_AT);
+   playTrack(0);waClearNotice()
+  }
   return
  }
  if(e&&e.target&&e.target.closest&&e.target.closest('#sound'))return;
  soundState(true);prepareSound();if(audio)audio.resume().catch(()=>{});
+ const s=songs[0];
+ if(s&&s!==waSong&&!s.paused){try{s.pause()}catch(err){}}
  resumeScore()
 }
 // 万一进片时微信 JS 桥还没就绪、配乐被拦成静音：桥就绪后自动把配乐接上（同样不需要手动点）
